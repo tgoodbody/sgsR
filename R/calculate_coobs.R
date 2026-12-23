@@ -49,30 +49,6 @@ calculate_coobs <- function(mraster,
                             filename = NULL,
                             overwrite = FALSE) {
   #--- check for required packages ---#
-  if (!requireNamespace("doParallel", quietly = TRUE)) {
-    stop("Package \"doParallel\" is needed for this function to work. Please install it.",
-      call. = FALSE
-    )
-  }
-
-  if (!requireNamespace("doSNOW", quietly = TRUE)) {
-    stop("Packag \"doSNOW\" is needed for this function to work. Please install it.",
-      call. = FALSE
-    )
-  }
-
-  if (!requireNamespace("foreach", quietly = TRUE)) {
-    stop("Package \"foreach\" is needed for this function to work. Please install it.",
-      call. = FALSE
-    )
-  }
-
-  if (!requireNamespace("snow", quietly = TRUE)) {
-    stop("Package \"snow\" is needed for this function to work. Please install it.",
-      call. = FALSE
-    )
-  }
-
   if (!requireNamespace("Rfast", quietly = TRUE)) {
     stop("Package \"Rfast\" is needed for this function to work. Please install it.",
       call. = FALSE
@@ -91,6 +67,30 @@ calculate_coobs <- function(mraster,
 
   if (!inherits(existing, "data.frame") && !inherits(existing, "sf")) {
     stop("'existing' must be a data.frame or sf object")
+  }
+
+  if (!is.numeric(cores) || length(cores) != 1 || is.na(cores) || cores < 1) {
+    stop("'cores' must be a numeric value >= 1", call. = FALSE)
+  }
+
+  if (cores > 1) {
+    if (!requireNamespace("doSNOW", quietly = TRUE)) {
+      stop("Package \"doSNOW\" is needed when 'cores > 1'. Please install it.",
+        call. = FALSE
+      )
+    }
+
+    if (!requireNamespace("foreach", quietly = TRUE)) {
+      stop("Package \"foreach\" is needed when 'cores > 1'. Please install it.",
+        call. = FALSE
+      )
+    }
+
+    if (!requireNamespace("snow", quietly = TRUE)) {
+      stop("Package \"snow\" is needed when 'cores > 1'. Please install it.",
+        call. = FALSE
+      )
+    }
   }
 
   if (!is.numeric(threshold)) {
@@ -136,33 +136,23 @@ calculate_coobs <- function(mraster,
       stats::na.omit()
   }
 
-  #--- create parallel processing structure ---#
-
-  cl <- snow::makeCluster(spec = cores, type = "SOCK")
-  doSNOW::registerDoSNOW(cl)
-
   #--- create progress text bar ---#
 
   iterations <- nrow(vals)
   pb <- utils::txtProgressBar(max = iterations, style = 3)
-  progress <- function(n) utils::setTxtProgressBar(pb, n)
-  opts <- list(progress = progress)
 
   M <- as.matrix(vals[, 3:ncol(vals)])
+  samples_mat <- as.matrix(samples[, 3:ncol(samples)])
   sample <- nrow(M) > 10000
+  ix <- NULL
   if (sample) ix <- sample(1:nrow(M), 10000)
 
-  `%dopar%` <- foreach::`%dopar%`
-
-  #--- iterate parallel processing of mahalanobis distance ---#
-
-  loop <- foreach::foreach(i = 1:iterations, .combine = "c", .options.snow = opts) %dopar% {
+  coobs_cell <- function(i, vals, M, samples_mat, covMat, threshold, sample, ix) {
     cell <- vals[i, 3:ncol(vals)]
 
     #--- Determine distance for each pixel in raster ---#
 
     pixDist <- Rfast::mahala(x = M, mu = as.matrix(cell), s = covMat)
-
 
     #--- Determine min and max distance values for each ---#
 
@@ -175,7 +165,7 @@ calculate_coobs <- function(mraster,
 
     #--- Determine distance for each sample location ---#
 
-    sampDist <- Rfast::mahala(x = as.matrix(samples[, 3:ncol(samples)]), mu = as.matrix(cell), s = covMat) # calculate distance of observations to all other pixels
+    sampDist <- Rfast::mahala(x = samples_mat, mu = as.matrix(cell), s = covMat) # calculate distance of observations to all other pixels
 
     #--- Normalize distance between data and samples ---#
 
@@ -193,11 +183,62 @@ calculate_coobs <- function(mraster,
 
     sum(sampNDist >= threshold)
   }
+  environment(coobs_cell) <- baseenv()
 
-  close(pb)
+  loop <- tryCatch(
+    {
+      if (cores == 1) {
+        #--- iterate sequential processing of mahalanobis distance ---#
 
-  #--- End parallel ---#
-  snow::stopCluster(cl)
+        out <- numeric(iterations)
+
+        for (i in seq_len(iterations)) {
+          out[i] <- coobs_cell(
+            i = i,
+            vals = vals,
+            M = M,
+            samples_mat = samples_mat,
+            covMat = covMat,
+            threshold = threshold,
+            sample = sample,
+            ix = ix
+          )
+          utils::setTxtProgressBar(pb, i)
+        }
+
+        out
+      } else {
+        #--- create parallel processing structure ---#
+
+        cl <- snow::makeCluster(spec = cores, type = "SOCK")
+        doSNOW::registerDoSNOW(cl)
+
+        progress <- function(n) utils::setTxtProgressBar(pb, n)
+        opts <- list(progress = progress)
+
+        `%dopar%` <- foreach::`%dopar%`
+
+        #--- iterate parallel processing of mahalanobis distance ---#
+
+        tryCatch(
+          foreach::foreach(i = seq_len(iterations), .combine = "c", .options.snow = opts) %dopar% {
+            coobs_cell(
+              i = i,
+              vals = vals,
+              M = M,
+              samples_mat = samples_mat,
+              covMat = covMat,
+              threshold = threshold,
+              sample = sample,
+              ix = ix
+            )
+          },
+          finally = snow::stopCluster(cl)
+        )
+      }
+    },
+    finally = close(pb)
+  )
 
   #--- Coerce output from parallel to a new attribute in covariates ---#
 
